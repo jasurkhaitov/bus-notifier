@@ -47,6 +47,8 @@ const STATE_FILE = env('STATE_FILE', path.join(__dirname, 'state.json'));
 const SITE_BASE = env('SITE_BASE', 'https://avtoticket.uz').replace(/\/+$/, '');
 const TELEGRAM_API = env('TELEGRAM_API', 'https://api.telegram.org').replace(/\/+$/, '');
 const PAGE_TIMEOUT = Number(env('PAGE_TIMEOUT', '45')) * 1000; // ms
+const FROM_NAME = env('FROM_NAME', 'Toshkent');
+const TO_NAME = env('TO_NAME', 'Denov');
 
 const siteUrl = (day) => `${SITE_BASE}/trips/${FROM_ID}/${TO_ID}/${day}`;
 
@@ -253,48 +255,83 @@ function compact(t) {
   };
 }
 
+/** Bo'sh joylar holati: 🟢 ko'p, 🟡 kam qoldi, 🔴 sotilgan */
+function seatIcon(free) {
+  if (free <= 0) return '🔴';
+  if (free <= 10) return '🟡';
+  return '🟢';
+}
+
+function seatText(free) {
+  if (free <= 0) return 'Joy qolmagan';
+  if (free <= 10) return `${free} ta joy qoldi`;
+  return `${free} ta bo'sh joy`;
+}
+
+const routeTitle = () => `${esc(FROM_NAME)} ➜ ${esc(TO_NAME)}`;
+
 function formatTrip(c) {
   const dep = parseDeparture(c.departure_at);
   const lines = [
-    '🚌 <b>Yangi reys chiqdi!</b>',
+    '🆕 <b>Yangi reys qo\'yildi!</b>',
     '',
-    `📍 <b>${esc(c.from)} → ${esc(c.to)}</b>`,
-    `🗓 Sana: <b>${dep.day}-${MONTHS[dep.month]}</b>, ${dep.weekday}`,
-    `🕔 Jo'nash vaqti: <b>${dep.hm}</b>`,
-    `💰 Bilet narxi: <b>${money(c.price)} so'm</b>`,
-    `💺 Bo'sh o'rinlar: ${c.free}`,
+    `🚏 <b>${esc(c.from)} ➜ ${esc(c.to)}</b>`,
+    '',
+    `📅 Sana: <b>${dep.day}-${MONTHS[dep.month]}, ${dep.weekday}</b>`,
+    `🕔 Jo'nash: <b>${dep.hm}</b>`,
+    `💵 Narx: <b>${money(c.price)} so'm</b>`,
+    `💺 Joylar: ${seatIcon(c.free)} <b>${seatText(c.free)}</b>`,
   ];
-  if (c.bus || c.route) {
-    lines.push(`🚍 ${esc(c.bus)}${c.bus && c.route ? ' · ' : ''}${esc(c.route)}`);
-  }
-  lines.push('', `<a href="${siteUrl(c.trip_date)}">👉 Chipta olish</a>`);
+  if (c.bus) lines.push(`🚌 Avtobus: ${esc(c.bus)}`);
+  if (c.route) lines.push(`🛣 Reys: ${esc(c.route)}`);
+  lines.push('', `🎫 <a href="${siteUrl(c.trip_date)}"><b>Chipta olish →</b></a>`);
   return lines.join('\n');
 }
 
 function formatStatus(state) {
-  const head = `📋 <b>Toshkent → Denov, ${rangeLabel()}</b>\n`;
-  if (!state.last_check) return `${head}\nBirinchi tekshiruv hali o'tmadi, biroz kuting.`;
   const trips = [...(state.current || [])].sort((a, b) => a.departure_at.localeCompare(b.departure_at));
-  let body;
-  if (!trips.length) {
-    body = "\nHozircha bu sanalarga reys qo'yilmagan.";
-  } else {
-    body = '\n' + trips.map((c) => {
-      const dep = parseDeparture(c.departure_at);
-      return `• ${dep.day}-${MONTHS[dep.month].slice(0, 3)} (${dep.weekday.slice(0, 3)}) ` +
-        `<b>${dep.hm}</b> — ${money(c.price)} so'm, ${c.free} o'rin`;
-    }).join('\n');
+  const head = [`🚌 <b>${routeTitle()}</b>`, `📆 ${rangeLabel()}`];
+
+  if (!state.last_check) {
+    return [...head, '', "⏳ Birinchi tekshiruv hali o'tmadi, biroz kuting."].join('\n');
   }
-  return `${head}${body}\n\n<i>Oxirgi tekshiruv: ${state.last_check}</i>`;
+  if (!trips.length) {
+    return [...head, '', "📭 Hozircha bu sanalarga reys qo'yilmagan.", '',
+      `🕐 <i>Oxirgi tekshiruv: ${state.last_check}</i>`].join('\n');
+  }
+
+  const lines = [`${head[0]}`, `${head[1]} · <b>${trips.length} ta reys</b>`];
+  let lastDay = '';
+  for (const c of trips) {
+    const dep = parseDeparture(c.departure_at);
+    if (c.trip_date !== lastDay) {
+      lastDay = c.trip_date;
+      lines.push('', `📅 <b>${dep.day}-${MONTHS[dep.month]}, ${dep.weekday}</b>`);
+    }
+    const seats = c.free > 0 ? `${c.free} joy` : 'sotilgan';
+    lines.push(`${seatIcon(c.free)} ${dep.hm} · ${money(c.price)} so'm · ${seats}`);
+  }
+  lines.push('', '🟢 joy bor   🟡 kam qoldi   🔴 sotilgan',
+    `🕐 <i>Oxirgi tekshiruv: ${state.last_check}</i>`);
+
+  let text = lines.join('\n');
+  if (text.length > 4000) text = text.slice(0, 3990) + '\n…'; // Telegram limiti 4096
+  return text;
 }
 
 function welcomeText() {
-  return 'Assalomu alaykum! 👋\n\n' +
-    `Men <b>Toshkent → Denov</b> yo'nalishida <b>${rangeLabel()}</b> kunlariga ` +
-    `har ${Math.round(CHECK_INTERVAL / 60)} daqiqada avtoticket.uz'ni tekshiraman va yangi reys ` +
-    "qo'yilishi bilan shu yerga xabar beraman.\n\n" +
-    '/holat — hozir mavjud reyslar\n' +
-    "/stop — xabarlarni o'chirish";
+  return [
+    '👋 <b>Assalomu alaykum!</b>',
+    '',
+    "Men yangi avtobus reyslarini kuzatib turaman va ular qo'yilishi bilan shu yerga xabar beraman 🔔",
+    '',
+    `🚏 Yo'nalish: <b>${routeTitle()}</b>`,
+    `📆 Sanalar: <b>${rangeLabel()}</b>`,
+    `⏱ Tekshiruv: <b>har ${Math.round(CHECK_INTERVAL / 60)} daqiqada</b>`,
+    '🌐 Manba: avtoticket.uz',
+    '',
+    "🔕 /stop — xabarlarni o'chirish",
+  ].join('\n');
 }
 
 // ------------------------------------------------------------------ tekshiruv
@@ -347,7 +384,7 @@ async function check(tg, state, dryRun = false) {
     state.seen[String(c.id)] = c.trip_date;
   }
 
-  // Xato bergan sanalardagi reyslarni /holat ro'yxatidan yo'qotmaslik uchun
+  // Xato bergan sanalardagi reyslarni /start ro'yxatidan yo'qotmaslik uchun
   if (failed) {
     for (const c of state.current || []) if (!found.has(String(c.id))) found.set(String(c.id), c);
   }
@@ -416,11 +453,9 @@ async function handleUpdate(tg, state, upd, botUsername) {
     addChat(state, chatId);
     await tg.send(chatId, welcomeText());
     await tg.send(chatId, formatStatus(state));
-  } else if (cmd === '/holat' || cmd === '/status') {
-    await tg.send(chatId, formatStatus(state));
   } else if (cmd === '/stop') {
     removeChat(state, chatId);
-    await tg.send(chatId, "🔕 Xabarlar o'chirildi. Qayta yoqish uchun /start bosing.");
+    await tg.send(chatId, "🔕 <b>Xabarlar o'chirildi.</b>\n\nQayta yoqish uchun /start bosing.");
   } else if (cmd === '/help') {
     await tg.send(chatId, welcomeText());
   }
@@ -495,7 +530,11 @@ async function main() {
   else await runForever(tg, state, me.username);
 }
 
-main().catch((e) => {
-  log.error(e.stack || e);
-  process.exit(1);
-});
+if (require.main === module) {
+  main().catch((e) => {
+    log.error(e.stack || e);
+    process.exit(1);
+  });
+}
+
+module.exports = { formatTrip, formatStatus, welcomeText };

@@ -496,7 +496,13 @@ async function runForever(tg, state, botUsername) {
 }
 
 async function runOnce(tg, state, botUsername) {
-  await pollUpdates(tg, state, botUsername, 0);
+  if (await pollUpdates(tg, state, botUsername, 0)) {
+    saveState(state);
+    // Telegram'ga "bu xabarlar o'qildi" deb darhol bildiramiz: holat fayli
+    // saqlanmay qolsa ham, keyingi run ularni qayta bajarmaydi.
+    await tg.call('getUpdates', { offset: state.offset, timeout: 0, limit: 1 })
+      .catch((e) => log.warn(`Update'larni tasdiqlab bo'lmadi: ${e.message}`));
+  }
   await check(tg, state);
   saveState(state);
 }

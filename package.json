@@ -1,0 +1,16 @@
+{
+  "name": "bus-notifier",
+  "version": "1.0.0",
+  "description": "avtoticket.uz yangi avtobus reyslari haqida Telegram xabarnomasi",
+  "main": "bot.js",
+  "private": true,
+  "engines": { "node": ">=18" },
+  "scripts": {
+    "start": "node bot.js",
+    "once": "node bot.js --once",
+    "test-site": "node bot.js --test"
+  },
+  "dependencies": {
+    "playwright": "1.63.0"
+  }
+}

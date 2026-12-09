@@ -2,8 +2,8 @@ name: bus-notifier
 
 on:
   schedule:
-    - cron: "*/10 * * * *"
-  workflow_dispatch:
+    - cron: "*/10 * * * *"   # har 10 daqiqada (GitHub ba'zan bir necha daqiqa kechiktiradi)
+  workflow_dispatch:          # qo'lda ishga tushirish tugmasi
 
 concurrency:
   group: bus-notifier
@@ -12,22 +12,30 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 8
     steps:
       - uses: actions/checkout@v4
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-node@v4
         with:
-          python-version: "3.12"
+          node-version: 22
+          cache: npm
 
+      - name: Paketlar va Chrome'ni o'rnatish
+        run: |
+          npm ci
+          npx playwright install --with-deps chromium
+
+      # Oldingi ishga tushirishdagi holatni (obunachilar, ko'rilgan reyslar) tiklash.
+      # Cache ochiq repoda ham boshqalarga ko'rinmaydi.
       - uses: actions/cache/restore@v4
         with:
           path: state.json
           key: state-${{ github.run_id }}
           restore-keys: state-
 
-      - name: Check trips
-        run: python bot.py --once
+      - name: Reyslarni tekshirish
+        run: node bot.js --once
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           DATE_FROM: "2026-12-10"

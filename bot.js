@@ -306,7 +306,9 @@ function formatStatus(state) {
     const dep = parseDeparture(c.departure_at);
     if (c.trip_date !== lastDay) {
       lastDay = c.trip_date;
-      lines.push('', `📅 <b>${dep.day}-${MONTHS[dep.month]}, ${dep.weekday}</b>`);
+      const url = siteUrl(c.trip_date);
+      lines.push('', `📅 <b>${dep.day}-${MONTHS[dep.month]}, ${dep.weekday}</b>`,
+        `🔗 <a href="${url}">${url.replace(/^https?:\/\//, '')}</a>`);
     }
     const seats = c.free > 0 ? `${c.free} joy` : 'sotilgan';
     lines.push(`${seatIcon(c.free)} ${dep.hm} · ${money(c.price)} so'm · ${seats}`);
@@ -414,17 +416,24 @@ async function broadcast(tg, state, text) {
 }
 
 // ------------------------------------------------------------------ Telegram update'lar
-async function handleUpdate(tg, state, upd, botUsername) {
+/** Salomlashuv va reyslar ro'yxati. Bitta run ichida har chatga faqat bir marta. */
+async function greet(tg, state, chatId, greeted) {
+  if (greeted.has(chatId)) return;
+  greeted.add(chatId);
+  await tg.send(chatId, welcomeText());
+  await tg.send(chatId, formatStatus(state));
+}
+
+async function handleUpdate(tg, state, upd, botUsername, greeted) {
   const mcm = upd.my_chat_member;
   if (mcm) { // bot guruhga qo'shildi / chiqarildi
     const chatId = mcm.chat.id;
     const status = mcm.new_chat_member.status;
     if (status === 'member' || status === 'administrator') {
-      if (!state.chats.includes(chatId)) {
-        addChat(state, chatId);
-        await tg.send(chatId, welcomeText());
-        await tg.send(chatId, formatStatus(state));
-      }
+      addChat(state, chatId);
+      // Shaxsiy chatda bu signal bilan birga /start xabari ham keladi,
+      // shuning uchun salomlashuvni faqat guruhlarga shu yerda yuboramiz.
+      if (mcm.chat.type !== 'private') await greet(tg, state, chatId, greeted);
     } else if (status === 'left' || status === 'kicked') {
       removeChat(state, chatId);
     }
@@ -451,10 +460,10 @@ async function handleUpdate(tg, state, upd, botUsername) {
 
   if (cmd === '/start') {
     addChat(state, chatId);
-    await tg.send(chatId, welcomeText());
-    await tg.send(chatId, formatStatus(state));
+    await greet(tg, state, chatId, greeted);
   } else if (cmd === '/stop') {
     removeChat(state, chatId);
+    greeted.delete(chatId);
     await tg.send(chatId, "🔕 <b>Xabarlar o'chirildi.</b>\n\nQayta yoqish uchun /start bosing.");
   } else if (cmd === '/help') {
     await tg.send(chatId, welcomeText());
@@ -465,10 +474,11 @@ async function pollUpdates(tg, state, botUsername, wait) {
   const updates = await tg.call('getUpdates', {
     offset: state.offset, timeout: wait, allowed_updates: ['message', 'my_chat_member'],
   }, wait + 15);
+  const greeted = new Set();
   for (const upd of updates) {
     state.offset = upd.update_id + 1;
     try {
-      await handleUpdate(tg, state, upd, botUsername);
+      await handleUpdate(tg, state, upd, botUsername, greeted);
     } catch (e) {
       log.error(`Update'ni qayta ishlashda xato: ${e.stack || e}`);
     }

@@ -40,13 +40,14 @@ const env = (k, d) => process.env[k] || d;
 const BOT_TOKEN = env('BOT_TOKEN', '');
 const FROM_ID = Number(env('FROM_ID', '1726'));        // Toshkent shahri
 const TO_ID = Number(env('TO_ID', '1722210'));         // Surxondaryo viloyati, Denov
-const DATE_FROM = env('DATE_FROM', '2026-12-10');
+const DATE_FROM = env('DATE_FROM', '2026-12-20');
 const DATE_TO = env('DATE_TO', '2026-12-31');
 const CHECK_INTERVAL = Number(env('CHECK_INTERVAL', '600'));   // soniya (10 daqiqa)
 const STATE_FILE = env('STATE_FILE', path.join(__dirname, 'state.json'));
 const SITE_BASE = env('SITE_BASE', 'https://avtoticket.uz').replace(/\/+$/, '');
 const TELEGRAM_API = env('TELEGRAM_API', 'https://api.telegram.org').replace(/\/+$/, '');
 const PAGE_TIMEOUT = Number(env('PAGE_TIMEOUT', '45')) * 1000; // ms
+const ADMIN_IDS = env('ADMIN_IDS', '').split(',').map((x) => Number(x.trim())).filter(Boolean);
 const FROM_NAME = env('FROM_NAME', 'Toshkent');
 const TO_NAME = env('TO_NAME', 'Denov');
 
@@ -115,15 +116,26 @@ class Telegram {
   }
 
   async call(method, params = {}, httpTimeoutSec = 30) {
-    const res = await fetch(this.base + method, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(params),
-      signal: AbortSignal.timeout(httpTimeoutSec * 1000),
-    });
-    const data = await res.json();
-    if (!data.ok) throw new TelegramError(data.error_code, data.description, data.parameters);
-    return data.result;
+    // Tarmoq bir lahza uzilsa (fetch failed, timeout), 3 martagacha qayta urinamiz
+    for (let attempt = 1; ; attempt++) {
+      let data;
+      try {
+        const res = await fetch(this.base + method, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify(params),
+          signal: AbortSignal.timeout(httpTimeoutSec * 1000),
+        });
+        data = await res.json();
+      } catch (e) {
+        if (attempt >= 4) throw e;
+        log.warn(`Telegram'ga ulanib bo'lmadi (${method}, ${e.message}), ${attempt * 5}s dan keyin qayta urinamiz`);
+        await sleep(attempt * 5000);
+        continue;
+      }
+      if (!data.ok) throw new TelegramError(data.error_code, data.description, data.parameters);
+      return data.result;
+    }
   }
 
   /** Natija: 'ok', 'gone' (chat yo'q / bot chiqarilgan), 'error' yoki yangi chat_id (raqam). */
@@ -159,7 +171,7 @@ class Telegram {
 
 // ------------------------------------------------------------------ holat (state)
 function loadState() {
-  const state = { offset: 0, chats: [], seen: {}, last_check: null, current: [] };
+  const state = { offset: 0, chats: [], titles: {}, seen: {}, last_check: null, current: [] };
   if (fs.existsSync(STATE_FILE)) {
     try {
       Object.assign(state, JSON.parse(fs.readFileSync(STATE_FILE, 'utf8')));
@@ -181,6 +193,40 @@ function addChat(state, id) {
     state.chats.push(id);
     log.info(`Obunachi qo'shildi: ${id}`);
   }
+}
+
+/** Guruh nomini eslab qolamiz (statistika uchun) */
+function rememberTitle(state, chat) {
+  if (!state.titles) state.titles = {};
+  if (chat && chat.type !== 'private' && chat.title) state.titles[chat.id] = chat.title;
+}
+
+function countSubscribers(state) {
+  const users = state.chats.filter((id) => id > 0).length;
+  return { users, groups: state.chats.length - users };
+}
+
+async function formatStats(tg, state) {
+  // Eski guruhlarning nomi saqlanmagan bo'lsa, Telegram'dan so'rab olamiz
+  if (!state.titles) state.titles = {};
+  for (const id of state.chats.filter((x) => x < 0 && !state.titles[x])) {
+    try {
+      const chat = await tg.call('getChat', { chat_id: id });
+      if (chat.title) state.titles[id] = chat.title;
+    } catch { /* nomini ololmasak, raqam bilan ko'rsatamiz */ }
+  }
+  const { users, groups } = countSubscribers(state);
+  const lines = [
+    '📊 <b>Statistika</b>',
+    '',
+    `👤 Foydalanuvchilar: <b>${users}</b>`,
+    `👥 Guruhlar: <b>${groups}</b>`,
+  ];
+  const groupIds = state.chats.filter((id) => id < 0);
+  for (const id of groupIds) lines.push(`   • ${esc((state.titles || {})[id] || `guruh ${id}`)}`);
+  lines.push('', `📦 Jami obunachilar: <b>${state.chats.length}</b>`);
+  if (state.last_check) lines.push(`🕐 Oxirgi tekshiruv: ${state.last_check}`);
+  return lines.join('\n');
 }
 
 function removeChat(state, id) {
@@ -375,6 +421,8 @@ async function check(tg, state, dryRun = false) {
     .map(([, c]) => c)
     .sort((a, b) => a.departure_at.localeCompare(b.departure_at));
   log.info(`Tekshirildi: ${checked} sana, ${found.size} reys, ${fresh.length} yangi, ${failed} xato`);
+  const subs = countSubscribers(state);
+  log.info(`Obunachilar: ${subs.users} ta foydalanuvchi, ${subs.groups} ta guruh`);
 
   // Birinchi tekshiruvda hozir bor reyslar "yangi" emas: ular haqida alohida
   // xabar yubormaymiz, oxirida bitta umumiy ro'yxat yuboramiz.
@@ -428,6 +476,7 @@ async function handleUpdate(tg, state, upd, botUsername, greeted) {
   const mcm = upd.my_chat_member;
   if (mcm) { // bot guruhga qo'shildi / chiqarildi
     const chatId = mcm.chat.id;
+    rememberTitle(state, mcm.chat);
     const status = mcm.new_chat_member.status;
     if (status === 'member' || status === 'administrator') {
       addChat(state, chatId);
@@ -443,11 +492,13 @@ async function handleUpdate(tg, state, upd, botUsername, greeted) {
   const msg = upd.message;
   if (!msg) return;
   const chatId = msg.chat.id;
+  rememberTitle(state, msg.chat);
 
   if (msg.migrate_to_chat_id) { // oddiy guruh supergroup'ga aylandi
     if (state.chats.includes(chatId)) {
       removeChat(state, chatId);
       addChat(state, msg.migrate_to_chat_id);
+      if (state.titles && state.titles[chatId]) state.titles[msg.migrate_to_chat_id] = state.titles[chatId];
     }
     return;
   }
@@ -465,6 +516,14 @@ async function handleUpdate(tg, state, upd, botUsername, greeted) {
     removeChat(state, chatId);
     greeted.delete(chatId);
     await tg.send(chatId, "🔕 <b>Xabarlar o'chirildi.</b>\n\nQayta yoqish uchun /start bosing.");
+  } else if (cmd === '/stats') {
+    const userId = (msg.from && msg.from.id) || chatId;
+    if (!ADMIN_IDS.length) {
+      await tg.send(chatId, `ℹ️ Admin hali sozlanmagan.\n\nSizning ID: <code>${userId}</code>\n` +
+        "Uni GitHub'da <b>ADMIN_IDS</b> secret'iga yozing.");
+    } else if (ADMIN_IDS.includes(userId)) {
+      await tg.send(chatId, await formatStats(tg, state));
+    } // boshqalarga javob bermaymiz
   } else if (cmd === '/help') {
     await tg.send(chatId, welcomeText());
   }

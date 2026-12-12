@@ -1,74 +1,75 @@
 # Bus Notifier 🚌
 
-avtoticket.uz'da **Toshkent → Denov** yo'nalishiga **10–31 dekabr** kunlari uchun yangi reys qo'yilsa, Telegram bot shu zahoti xabar beradi.
-Bot har 10 daqiqada har bir sanani tekshiradi (o'tib ketgan kunlarni tashlab ketadi) va bir reys haqida faqat bir marta yozadi.
+A Telegram bot that watches avtoticket.uz and sends a message as soon as a new **Tashkent → Denov** bus trip is posted for **December 20–31**.
+Every 10 minutes the bot checks each date in the range. It skips dates that have already passed and reports each trip only once.
+
+Bot messages are in Uzbek. Example notification:
 
 ```
-🚌 Yangi reys chiqdi!
+🆕 Yangi reys qo'yildi!
 
-📍 Toshkent → Denov
-🗓 Sana: 30-dekabr, Chorshanba
-🕔 Jo'nash vaqti: 17:00
-💰 Bilet narxi: 230 000 so'm
-💺 Bo'sh o'rinlar: 39
-🚍 YUTONG 51 · Toshkent - Denov - Uzun
+🚏 Toshkent ➜ Denov
 
-👉 Chipta olish
+📅 Sana: 30-dekabr, Chorshanba
+🕔 Jo'nash: 17:00
+💵 Narx: 230 000 so'm
+💺 Joylar: 🟢 39 ta bo'sh joy
+🚌 Avtobus: YUTONG 51
+🛣 Reys: Toshkent - Denov - Uzun
+
+🎫 Chipta olish →
 ```
 
-## Buyruqlar
+The message gives the route, date, departure time, ticket price, free seats and bus, and ends with a link to the booking page.
+Seat icons: 🟢 more than 10 seats free, 🟡 10 or fewer left, 🔴 sold out.
 
-| Buyruq | Nima qiladi |
+## Commands
+
+| Command | What it does |
 |---|---|
-| `/start` | Xabarlarga obuna bo'lish va hozirgi reyslarni ko'rish |
-| `/holat` | Hozir mavjud reyslar ro'yxati |
-| `/stop` | Xabarlarni o'chirish |
+| `/start` | Subscribe to notifications and get the current list of trips (grouped by date, with a link to each date's page) |
+| `/stop` | Unsubscribe |
+| `/stats` | Number of subscribed users and groups, with group names. Admins only (`ADMIN_IDS`); the bot ignores it from anyone else |
 
-Botni guruhga qo'shsangiz, u o'zi obuna bo'lib, guruhga yozadi. Guruhdan chiqarilsa, obuna o'chadi.
+If you add the bot to a group, it subscribes the group automatically and posts there. Removing it from the group unsubscribes the group.
 
-## Kompyuterda sinash (Node.js 18+)
+## GitHub Actions (free, no server needed)
 
-```bash
-npm install
-npx playwright install --with-deps chromium   # ko'rinmas Chrome (sudo paroli so'ralishi mumkin)
-node bot.js --test                            # Telegram'siz: saytdan nima kelayotganini ko'rsatadi
-```
+1. Upload these files to the repo: `bot.js`, `package.json`, `package-lock.json`, `.github/workflows/notifier.yml`.
+2. Under **Settings → Secrets and variables → Actions**, add these secrets:
+   - `BOT_TOKEN`: the token from @BotFather
+   - `ADMIN_IDS`: Telegram IDs allowed to use `/stats`, separated by commas. To find yours, message @userinfobot, or send `/stats` to the bot before this secret is set and it will reply with your ID.
+3. Go to **Actions → bus-notifier → Run workflow**. If the log shows `Tekshirildi: … reys, … 0 xato` ("checked: … trips, … 0 errors"), it's working.
 
-Telegram bilan ishga tushirish:
+### Reliable 10-minute schedule (cron-job.org)
 
-```bash
-cp .env.example .env      # ichiga BOT_TOKEN yozing
-node bot.js
-```
+GitHub's own `schedule` trigger often runs late or skips runs, so a free cron-job.org job starts the workflow instead:
 
-## GitHub Actions (bepul, server kerak emas)
+1. Create a GitHub **fine-grained token**:
+   - Repository access: only this repo
+   - Permission: **Actions: Read and write**
+2. Create a cron job on cron-job.org with these settings:
 
-1. Repoga quyidagilarni yuklang: `bot.js`, `package.json`, `package-lock.json`, `.github/workflows/notifier.yml`.
-2. **Settings → Secrets and variables → Actions** bo'limida `BOT_TOKEN` secret'ini qo'shing.
-3. **Actions → bus-notifier → Run workflow** ni bosing. Log'da `Tekshirildi: … reys, … 0 xato` chiqsa, ishlayapti.
+   **URL**
+   ```
+   https://api.github.com/repos/<user>/bus-notifier/actions/workflows/notifier.yml/dispatches
+   ```
 
-Cheklovlar:
-- GitHub cron ba'zan bir necha daqiqa kechikadi.
-- `/start` javobi keyingi tekshiruvda keladi, ya'ni 10 daqiqagacha kutish mumkin.
+   **Schedule:** every 10 minutes
 
-## Docker (VPS yoki doim yoqiq kompyuter)
+   **Method:** `POST`
 
-```bash
-docker build -t bus-notifier .
-docker run -d --restart=always --env-file .env -v bus-data:/data --name bus-notifier bus-notifier
-```
+   **Headers**
 
-## Sozlamalar (`.env` yoki workflow ichida)
+   | Key | Value |
+   |---|---|
+   | `Accept` | `application/vnd.github+json` |
+   | `Authorization` | `Bearer <token>` |
+   | `X-GitHub-Api-Version` | `2022-11-28` |
+   | `Content-Type` | `application/json` |
 
-- `FROM_ID`, `TO_ID`: saytdagi URL'dagi raqamlar (`avtoticket.uz/trips/1726/1722210/...`)
-- `DATE_FROM`, `DATE_TO`: sanalar oralig'i
-- `CHECK_INTERVAL`: soniyada (600 = 10 daqiqa)
-
-## Qanday ishlaydi
-
-Sayt reyslarni `wapi.avtoticket.uz/api/api-trips` API'sidan oladi, lekin bu API faqat saytning o'z sahifasidan
-kelgan so'rovlarga javob beradi. Shuning uchun bot har bir sana sahifasini ko'rinmas Chrome'da (Playwright)
-oddiy foydalanuvchi kabi ochadi va sahifa o'zi yuklagan reyslar ro'yxatini o'qiydi.
-Yangi reys `id`'si chiqsa, barcha obunachilarga xabar ketadi. Obunachilar va ko'rilgan reyslar `state.json`da saqlanadi.
-
-> Sayt sahifasi yoki API'si o'zgarsa, bot to'xtab qolishi mumkin. Avval `node bot.js --test` bilan tekshiring.
+   **Body**
+   ```
+   {"ref":"main"}
+   ```
+3. Run **Test run**. A `204 No Content` response means it works.

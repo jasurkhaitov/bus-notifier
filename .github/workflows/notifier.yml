@@ -39,11 +39,11 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
-          DATE_FROM: "2026-12-20"
+          DATE_FROM: "2026-12-19"
           DATE_TO: "2026-12-31"
 
       - uses: actions/cache/save@v4
         if: always()
         with:
           path: state.json
-          key: state-${{ github.run_id }}
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}

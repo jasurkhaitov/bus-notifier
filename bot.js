@@ -40,13 +40,15 @@ const env = (k, d) => process.env[k] || d;
 const BOT_TOKEN = env('BOT_TOKEN', '');
 const FROM_ID = Number(env('FROM_ID', '1726'));        // Toshkent shahri
 const TO_ID = Number(env('TO_ID', '1722210'));         // Surxondaryo viloyati, Denov
-const DATE_FROM = env('DATE_FROM', '2026-12-20');
-const DATE_TO = env('DATE_TO', '2026-12-31');
+const DATE_FROM = env('DATE_FROM', '2026-12-19');
+const DATE_TO = env('DATE_TO', '2026-12-22');
 const CHECK_INTERVAL = Number(env('CHECK_INTERVAL', '600'));   // soniya (10 daqiqa)
 const STATE_FILE = env('STATE_FILE', path.join(__dirname, 'state.json'));
 const SITE_BASE = env('SITE_BASE', 'https://avtoticket.uz').replace(/\/+$/, '');
 const TELEGRAM_API = env('TELEGRAM_API', 'https://api.telegram.org').replace(/\/+$/, '');
 const PAGE_TIMEOUT = Number(env('PAGE_TIMEOUT', '45')) * 1000; // ms
+const PARALLEL = Math.max(1, Number(env('PARALLEL', '4')));          // bir vaqtda ochiladigan sahifalar
+const BROWSER_CHANNEL = env('BROWSER_CHANNEL', '');                  // 'chrome' = tizimdagi Chrome
 const ADMIN_IDS = env('ADMIN_IDS', '').split(',').map((x) => Number(x.trim())).filter(Boolean);
 const FROM_NAME = env('FROM_NAME', 'Toshkent');
 const TO_NAME = env('TO_NAME', 'Denov');
@@ -241,15 +243,26 @@ function removeChat(state, id) {
 class Site {
   async open() {
     const { chromium } = require('playwright');
-    this.browser = await chromium.launch({ headless: true });
-    const ctx = await this.browser.newContext({ locale: 'uz-UZ', timezoneId: 'Asia/Tashkent' });
-    this.page = await ctx.newPage();
+    try {
+      // GitHub serverida Chrome oldindan o'rnatilgan: uni ishlatsak, yuklab olish shart emas
+      this.browser = await chromium.launch({ headless: true, ...(BROWSER_CHANNEL ? { channel: BROWSER_CHANNEL } : {}) });
+    } catch (e) {
+      if (!BROWSER_CHANNEL) throw e;
+      log.warn(`${BROWSER_CHANNEL} topilmadi, Playwright Chromium ishlatiladi`);
+      this.browser = await chromium.launch({ headless: true });
+    }
+    this.ctx = await this.browser.newContext({ locale: 'uz-UZ', timezoneId: 'Asia/Tashkent' });
     // Rasmlar va shriftlar kerak emas: tezroq yuklanadi
-    await this.page.route('**/*', (route) => {
+    await this.ctx.route('**/*', (route) => {
       const type = route.request().resourceType();
       return ['image', 'font', 'media'].includes(type) ? route.abort() : route.continue();
     });
+    this.pages = [];
     return this;
+  }
+
+  async getPage() {
+    return this.pages.pop() || this.ctx.newPage();
   }
 
   async close() {
@@ -266,11 +279,17 @@ class Site {
         return false;
       }
     };
-    const [resp] = await Promise.all([
-      this.page.waitForResponse(isTripsResponse, { timeout: PAGE_TIMEOUT }),
-      this.page.goto(siteUrl(day), { waitUntil: 'commit', timeout: PAGE_TIMEOUT }),
-    ]);
-    const res = await resp.json();
+    const page = await this.getPage();
+    let res;
+    try {
+      const [resp] = await Promise.all([
+        page.waitForResponse(isTripsResponse, { timeout: PAGE_TIMEOUT }),
+        page.goto(siteUrl(day), { waitUntil: 'commit', timeout: PAGE_TIMEOUT }),
+      ]);
+      res = await resp.json();
+    } finally {
+      this.pages.push(page);
+    }
     if (!res.success) throw new Error(`Sayt xatosi: ${JSON.stringify(res.errors || res)}`);
     const d = (res.data || []).find((x) => x.name === day);
     return (d && d.trips) || [];
@@ -393,16 +412,22 @@ async function check(tg, state, dryRun = false) {
     const site = new Site();
     try {
       await site.open();
-      for (const day of days) {
-        checked++;
-        try {
-          for (const t of await site.trips(day)) found.set(String(t.id), compact(t));
-        } catch (e) { // tarmoq / sayt xatosi: keyingi sanaga o'tamiz
-          failed++;
-          log.warn(`${day} sanani tekshirib bo'lmadi: ${String(e.message).split('\n')[0].slice(0, 200)}`);
+      // Bir nechta sanani bir vaqtda tekshiramiz (PARALLEL ta sahifa)
+      const queue = [...days];
+      const worker = async () => {
+        for (let day = queue.shift(); day; day = queue.shift()) {
+          checked++;
+          try {
+            for (const t of await site.trips(day)) found.set(String(t.id), compact(t));
+          } catch (e) { // tarmoq / sayt xatosi: keyingi sanaga o'tamiz
+            failed++;
+            log.warn(`${day} sanani tekshirib bo'lmadi: ${String(e.message).split('\n')[0].slice(0, 200)}`);
+          }
         }
-        await sleep(1000); // saytga ortiqcha yuk bermaslik uchun
-      }
+      };
+      const t0 = Date.now();
+      await Promise.all(Array.from({ length: Math.min(PARALLEL, days.length) }, worker));
+      log.info(`${days.length} sana ${((Date.now() - t0) / 1000).toFixed(1)} soniyada tekshirildi`);
     } catch (e) {
       log.error(`Brauzerni ishga tushirib bo'lmadi: ${e.message}`);
       return;

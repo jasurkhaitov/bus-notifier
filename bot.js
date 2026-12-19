@@ -50,6 +50,13 @@ const PAGE_TIMEOUT = Number(env('PAGE_TIMEOUT', '45')) * 1000; // ms
 const PARALLEL = Math.max(1, Number(env('PARALLEL', '4')));          // bir vaqtda ochiladigan sahifalar
 const BROWSER_CHANNEL = env('BROWSER_CHANNEL', '');                  // 'chrome' = tizimdagi Chrome
 const ADMIN_IDS = env('ADMIN_IDS', '').split(',').map((x) => Number(x.trim())).filter(Boolean);
+// Avtomatik band qilish (faqat AUTO_BOOK=1 bo'lsa)
+const AUTO_BOOK = env('AUTO_BOOK', '') === '1';
+const AVTOTICKET_TOKEN = env('AVTOTICKET_TOKEN', '');      // saytdagi localStorage "auth_token"
+const AVTOTICKET_USER = env('AVTOTICKET_USER', '');        // saytdagi localStorage "auth_user" (ixtiyoriy)
+const REMIND_EVERY = Number(env('REMIND_EVERY', '30'));    // eslatma oralig'i, soniya
+let PASSENGER = null;                                       // {gender,name,passport,birth,phone,email}
+try { PASSENGER = JSON.parse(env('PASSENGER', '') || 'null'); } catch { PASSENGER = 'invalid'; }
 const FROM_NAME = env('FROM_NAME', 'Toshkent');
 const TO_NAME = env('TO_NAME', 'Denov');
 
@@ -240,17 +247,21 @@ function removeChat(state, id) {
 }
 
 // ------------------------------------------------------------------ sayt (Playwright)
+async function launchBrowser() {
+  const { chromium } = require('playwright');
+  try {
+    // GitHub serverida Chrome oldindan o'rnatilgan: uni ishlatsak, yuklab olish shart emas
+    return await chromium.launch({ headless: true, ...(BROWSER_CHANNEL ? { channel: BROWSER_CHANNEL } : {}) });
+  } catch (e) {
+    if (!BROWSER_CHANNEL) throw e;
+    log.warn(`${BROWSER_CHANNEL} topilmadi, Playwright Chromium ishlatiladi`);
+    return chromium.launch({ headless: true });
+  }
+}
+
 class Site {
   async open() {
-    const { chromium } = require('playwright');
-    try {
-      // GitHub serverida Chrome oldindan o'rnatilgan: uni ishlatsak, yuklab olish shart emas
-      this.browser = await chromium.launch({ headless: true, ...(BROWSER_CHANNEL ? { channel: BROWSER_CHANNEL } : {}) });
-    } catch (e) {
-      if (!BROWSER_CHANNEL) throw e;
-      log.warn(`${BROWSER_CHANNEL} topilmadi, Playwright Chromium ishlatiladi`);
-      this.browser = await chromium.launch({ headless: true });
-    }
+    this.browser = await launchBrowser();
     this.ctx = await this.browser.newContext({ locale: 'uz-UZ', timezoneId: 'Asia/Tashkent' });
     // Rasmlar va shriftlar kerak emas: tezroq yuklanadi
     await this.ctx.route('**/*', (route) => {
@@ -296,6 +307,274 @@ class Site {
   }
 }
 
+// ------------------------------------------------------------------ avtomatik band qilish
+class BookError extends Error {
+  constructor(message, code = 'ERROR') {
+    super(message);
+    this.code = code;
+  }
+}
+
+const digits = (s) => String(s || '').replace(/\D/g, '');
+
+/** Maskali maydonga (sana, telefon) harfma-harf yozamiz va natijani tekshiramiz. */
+async function typeMasked(loc, value) {
+  for (const variant of [digits(value), value]) {
+    await loc.click();
+    await loc.press('Control+A');
+    await loc.press('Backspace');
+    await loc.pressSequentially(variant, { delay: 30 });
+    if (digits(await loc.inputValue()) === digits(value)) return;
+  }
+  throw new BookError(`Maydonga "${value}" yozib bo'lmadi (qiymat: "${await loc.inputValue()}")`);
+}
+
+/**
+ * Reysni band qiladi: joy sahifasi → "Roziman" → eng kichik raqamli bo'sh joy → Keyingi →
+ * yo'lovchi formasi → To'lov → to'lov usuli (Payme) → To'lash.
+ * dryRun=true bo'lsa, formani to'ldirib, "To'lov"ni bosmasdan to'xtaydi.
+ */
+async function bookTrip(c, { dryRun = false, screenshot = null } = {}) {
+  if (!AVTOTICKET_TOKEN) throw new BookError("AVTOTICKET_TOKEN sozlanmagan", 'TOKEN');
+  if (!PASSENGER || PASSENGER === 'invalid' || !PASSENGER.name || !PASSENGER.passport) {
+    throw new BookError("PASSENGER secret'i noto'g'ri yoki bo'sh", 'CONFIG');
+  }
+  const step = (m) => log.info(`Bron: ${m}`);
+  const browser = await launchBrowser();
+  const ctx = await browser.newContext({
+    locale: 'uz-UZ', timezoneId: 'Asia/Tashkent', viewport: { width: 1440, height: 1000 },
+  });
+  // Saytga sizning akkauntingiz bilan kiramiz
+  await ctx.addInitScript(([tok, user]) => {
+    try {
+      localStorage.setItem('auth_token', tok);
+      if (user) {
+        localStorage.setItem('auth_user', user);
+        const uuid = (JSON.parse(user) || {}).uuid;
+        if (uuid) localStorage.setItem('guest_id', uuid);
+      }
+      localStorage.setItem('lang', 'uz');
+    } catch { /* */ }
+  }, [AVTOTICKET_TOKEN, AVTOTICKET_USER]);
+  const page = await ctx.newPage();
+  const loginCheck = () => {
+    if (/\/login/.test(page.url())) throw new BookError("Saytga kirish kaliti (token) eskirgan", 'TOKEN');
+  };
+  try {
+    const url = `${SITE_BASE}/tickets/${FROM_ID}/${TO_ID}/${c.trip_date}/${c.id}/${c.api_id || 0}`;
+    step(`joy sahifasi: ${url}`);
+    await page.goto(url, { waitUntil: 'domcontentloaded', timeout: PAGE_TIMEOUT });
+    await page.waitForSelector('.seat_chair', { timeout: PAGE_TIMEOUT });
+    loginCheck();
+
+    // "Diqqat!" oynasi → Roziman
+    const agree = page.locator('button.swal2-confirm');
+    try { await agree.waitFor({ state: 'visible', timeout: 4000 }); await agree.click(); step('Roziman bosildi'); } catch { /* oyna chiqmadi */ }
+    await page.locator('.swal2-container').waitFor({ state: 'detached', timeout: 5000 }).catch(() => {});
+
+    // Eng kichik raqamli bo'sh joy
+    const seat = await page.evaluate(() => [...document.querySelectorAll('.seat_chair.empty')]
+      .map((e) => Number((e.querySelector('.seat_chair_number') || {}).textContent))
+      .filter((n) => n > 0).sort((a, b) => a - b)[0] || null);
+    if (!seat) throw new BookError("Bo'sh joy qolmagan", 'NO_SEAT');
+    step(`${seat}-joy tanlanmoqda`);
+    const chooseResp = page.waitForResponse((r) => r.url().includes('choose-api-seat'), { timeout: 10000 }).catch(() => null);
+    await page.locator('.seat_chair.empty')
+      .filter({ has: page.locator('.seat_chair_number', { hasText: new RegExp(`^\\s*${seat}\\s*$`) }) })
+      .first().click();
+    const cr = await chooseResp;
+    if (cr) {
+      let body = '';
+      try { body = (await cr.text()).replace(/\s+/g, ' ').slice(0, 300); } catch { /* */ }
+      step(`saytning joy javobi: HTTP ${cr.status()}${/"errors"\s*:\s*\{/.test(body) ? ` ${body}` : ''}`);
+      if (cr.status() === 401 || cr.status() === 403) throw new BookError("Sayt kirishni rad etdi (token eskirgan yoki noto'g'ri)", 'TOKEN');
+      if (/"errors"\s*:\s*\{/.test(body)) throw new BookError(`Sayt joyni bermadi: ${body.slice(0, 200)}`);
+    } else {
+      step("joy bosildi, lekin sayt joy so'roviga javob bermadi (bosish ishlamagan bo'lishi mumkin)");
+    }
+    await page.waitForTimeout(700);
+    loginCheck();
+    const popupErr = await page.locator('.swal2-popup.swal2-icon-error').isVisible().catch(() => false);
+    if (popupErr) throw new BookError(`Joyni tanlab bo'lmadi: ${(await page.locator('.swal2-popup').innerText()).trim().slice(0, 150)}`);
+
+    // Keyingi
+    await page.waitForFunction(() => {
+      const b = [...document.querySelectorAll('button')].find((x) => /Keyingi/.test(x.textContent));
+      return b && !b.disabled;
+    }, null, { timeout: 15000 });
+    await page.getByRole('button', { name: /Keyingi/ }).click();
+    step('Keyingi bosildi');
+
+    // Yo'lovchi formasi
+    await page.waitForSelector('input[placeholder*="Pasport"], input[placeholder*="KK-OO"]', { timeout: PAGE_TIMEOUT });
+    const mapped = await page.evaluate(() => {
+      const pass = document.querySelector('input[placeholder*="Pasport"]');
+      let card = pass;
+      while (card && card.querySelectorAll('input:not([type=radio]):not([type=checkbox])').length < 4) card = card.parentElement;
+      const inputs = [...(card || document).querySelectorAll('input:not([type=radio]):not([type=checkbox])')]
+        .filter((i) => i.offsetParent !== null);
+      const left = [];
+      for (const i of inputs) {
+        const ph = (i.placeholder || '').toLowerCase();
+        let f = null;
+        if (ph.includes('pasport')) f = 'passport';
+        else if (ph.includes('kk-oo') || ph.includes('dd-mm')) f = 'birth';
+        else if (i.type === 'email' || ph.includes('mail')) f = 'email';
+        else if (i.type === 'tel' || ph.startsWith('+') || (i.value || '').startsWith('+')) f = 'phone';
+        if (f) i.dataset.botField = f; else left.push(i);
+      }
+      if (left[0]) left[0].dataset.botField = 'name';
+      return inputs.map((i) => i.dataset.botField || '?');
+    });
+    step(`forma maydonlari: ${mapped.join(', ')}`);
+    for (const f of ['name', 'passport', 'birth', 'phone']) {
+      if (!mapped.includes(f)) throw new BookError(`Formada "${f}" maydoni topilmadi`);
+    }
+    const field = (f) => page.locator(`[data-bot-field="${f}"]`).first();
+
+    const genderText = /^(f|ayol|female|w)/i.test(PASSENGER.gender || '') ? 'Ayol' : 'Erkak';
+    await page.getByText(genderText, { exact: true }).first().click();
+    await field('name').fill(PASSENGER.name);
+    await field('passport').fill(PASSENGER.passport);
+    await typeMasked(field('birth'), PASSENGER.birth);
+    await typeMasked(field('phone'), PASSENGER.phone);
+    if (PASSENGER.email && mapped.includes('email')) await field('email').fill(PASSENGER.email);
+    step('forma to\'ldirildi');
+    if (dryRun) {
+      if (screenshot) await page.screenshot({ path: screenshot, fullPage: true });
+      return { seat, dryRun: true };
+    }
+
+    // To'lov (buyurtma yaratiladi, joy 10 daqiqaga bron qilinadi)
+    await page.getByRole('button', { name: /To.?lov|Sotib olish/i }).last().click();
+    step("To'lov bosildi");
+    const outcome = await Promise.race([
+      page.waitForSelector('text=/Bron amal qiladi|To.lov usuli/', { timeout: PAGE_TIMEOUT }).then(() => 'ok'),
+      page.waitForSelector('.swal2-popup.swal2-icon-error', { timeout: PAGE_TIMEOUT }).then(() => 'error'),
+    ]);
+    loginCheck();
+    if (outcome === 'error') {
+      throw new BookError(`Buyurtma rad etildi: ${(await page.locator('.swal2-popup').innerText()).trim().slice(0, 200)}`);
+    }
+
+    const bodyText = await page.locator('body').innerText();
+    const left = (bodyText.match(/Bron amal qiladi[^\d]*(\d{1,2}):(\d{2})/) || []);
+    const secondsLeft = left[1] ? Number(left[1]) * 60 + Number(left[2]) : 600;
+    const orderUrl = page.url();
+    step(`bron qilindi, ${secondsLeft}s qoldi`);  // havolalar log'ga yozilmaydi (repo ochiq)
+
+    // Payme → To'lash: to'lov sahifasi havolasini olamiz (to'lovni o'zingiz qilasiz)
+    let payUrl = null;
+    try {
+      await page.getByText(/Karta orqali|Payme/i).first().click();
+      const btn = page.getByRole('button', { name: /To.?lash/i }).first();
+      await page.waitForFunction(() => {
+        const b = [...document.querySelectorAll('button')].find((x) => /To.?lash/.test(x.textContent));
+        return b && !b.disabled;
+      }, null, { timeout: 8000 });
+      const before = page.url();
+      const popupP = ctx.waitForEvent('page', { timeout: 15000 }).catch(() => null);
+      await btn.click();
+      await Promise.race([page.waitForURL((u) => u.toString() !== before, { timeout: 15000 }), popupP]).catch(() => {});
+      const popup = await Promise.race([popupP, sleep(500).then(() => null)]);
+      if (popup) { await popup.waitForLoadState('domcontentloaded').catch(() => {}); payUrl = popup.url(); }
+      else if (page.url() !== before) payUrl = page.url();
+      step(payUrl ? "to'lov havolasi olindi" : "to'lov havolasi olinmadi");
+    } catch (e) {
+      log.warn(`Bron: Payme havolasini olib bo'lmadi: ${e.message.split('\n')[0]}`);
+    }
+    if (screenshot) await page.screenshot({ path: screenshot, fullPage: true }).catch(() => {});
+    return { seat, orderUrl, payUrl, secondsLeft, bookedAt: Date.now() };
+  } catch (e) {
+    if (screenshot) await page.screenshot({ path: screenshot, fullPage: true }).catch(() => {});
+    if (e instanceof BookError) throw e;
+    throw new BookError(String(e.message).split('\n')[0].slice(0, 250));
+  } finally {
+    await browser.close().catch(() => {});
+  }
+}
+
+function formatBooked(c, r, secondsLeft) {
+  const dep = parseDeparture(c.departure_at);
+  const mm = Math.floor(secondsLeft / 60);
+  const ss = String(secondsLeft % 60).padStart(2, '0');
+  const lines = [
+    '🚨🎟 <b>JOY BAND QILINDI! TEZROQ TO\'LANG!</b>',
+    '',
+    `🚏 <b>${routeTitle()}</b>`,
+    `📅 ${dep.day}-${MONTHS[dep.month]}, ${dep.weekday} · 🕔 <b>${dep.hm}</b>`,
+    `💺 Joy: <b>${r.seat}</b> · 💵 ${money(c.price)} so'm`,
+    `👤 ${esc(PASSENGER.name)}`,
+    '',
+    `⏳ Bron yana <b>${mm}:${ss}</b> amal qiladi`,
+  ];
+  if (r.payUrl) lines.push(`💳 <a href="${r.payUrl}"><b>To'lov sahifasi →</b></a>`);
+  if (r.orderUrl) lines.push(`🧾 <a href="${r.orderUrl}">To'lov usulini tanlash</a>`);
+  lines.push("<i>Havolalar telefoningizda avtoticket.uz'ga kirgan bo'lsangiz ochiladi.</i>");
+  lines.push('', "To'lagach /tolandi deb yozing, eslatmalar to'xtaydi.");
+  return lines.join('\n');
+}
+
+let botUsernameGlobal = '';
+let remindersStopped = false;
+
+const adminChats = () => ADMIN_IDS;
+
+async function notifyAdmins(tg, text) {
+  for (const id of adminChats()) await tg.send(id, text);
+}
+
+/** Bron muddati tugaguncha yoki /tolandi yozilguncha adminlarga eslatma yuboramiz. */
+async function remindUntilPaid(tg, state, c, r) {
+  remindersStopped = false;
+  const expires = r.bookedAt + r.secondsLeft * 1000;
+  const deadline = expires - Math.min(15, r.secondsLeft / 4) * 1000;  // tugashiga oz qolganda to'xtaymiz
+  for (let first = true; ; first = false) {
+    const secondsLeft = Math.max(0, Math.round((expires - Date.now()) / 1000));
+    if (!first && (remindersStopped || Date.now() >= deadline)) break;   // birinchi xabar har doim ketadi
+    await notifyAdmins(tg, formatBooked(c, r, secondsLeft));
+    // Kutish davomida Telegram buyruqlarini ham qabul qilamiz (/tolandi shu yerda keladi)
+    const wait = Math.max(1, Math.min(REMIND_EVERY, Math.floor((deadline - Date.now()) / 1000)));
+    const until = Date.now() + wait * 1000;
+    while (!remindersStopped && Date.now() < until) {   // Telegram erta javob qaytarsa ham, oraliqni saqlaymiz
+      try {
+        const left = Math.max(1, Math.ceil((until - Date.now()) / 1000));
+        if (await pollUpdates(tg, state, botUsernameGlobal, left)) saveState(state);
+      } catch (e) {
+        log.warn(`Eslatma paytida update'larni o'qib bo'lmadi: ${e.message}`);
+        await sleep(Math.min(5000, Math.max(0, until - Date.now())));
+      }
+    }
+  }
+  if (remindersStopped) {
+    await notifyAdmins(tg, "✅ Eslatmalar to'xtatildi. Oq yo'l! 🚌");
+  } else {
+    await notifyAdmins(tg, "⌛️ Bron muddati tugadi. To'lanmagan bo'lsa, joy bo'shatiladi.");
+  }
+}
+
+async function tryAutoBook(tg, state, fresh) {
+  if (!AUTO_BOOK || state.autobook === false || !tg) return;
+  if (!ADMIN_IDS.length) { log.warn('Bron: ADMIN_IDS sozlanmagan, avtomatik bron o\'tkazib yuborildi'); return; }
+  const target = fresh.filter((c) => c.free > 0).sort((a, b) => a.departure_at.localeCompare(b.departure_at))[0];
+  if (!target) return;
+  const dep = parseDeparture(target.departure_at);
+  log.info(`Bron: ${target.trip_date} ${dep.hm} reysini band qilishga urinamiz`);
+  try {
+    const r = await bookTrip(target);
+    state.bookings = [...(state.bookings || []), { trip: target.id, seat: r.seat, at: new Date().toISOString() }].slice(-20);
+    saveState(state);
+    await remindUntilPaid(tg, state, target, r);
+  } catch (e) {
+    log.error(`Bron: ${e.message}`);
+    const why = e.code === 'TOKEN'
+      ? "🔑 Saytga kirish kaliti eskirgan.\n\navtoticket.uz'ga qaytadan kiring va yangi <b>auth_token</b>ni GitHub'dagi <b>AVTOTICKET_TOKEN</b> secret'iga yozing."
+      : `Sabab: ${esc(e.message)}`;
+    await notifyAdmins(tg, `⚠️ <b>${dep.day}-${MONTHS[dep.month]} ${dep.hm} reysini avtomatik band qilib bo'lmadi.</b>\n\n${why}\n\n` +
+      `Tezroq o'zingiz oling: ${siteUrl(target.trip_date)}`);
+  }
+}
+
 // ------------------------------------------------------------------ matnlar
 function rangeLabel() {
   const [, m1, d1] = DATE_FROM.split('-').map(Number);
@@ -309,6 +588,7 @@ function compact(t) {
   const sold = t.sold_seats || 0;
   return {
     id: t.id,
+    api_id: t.api_id == null ? 0 : t.api_id,
     departure_at: t.departure_at || '',
     trip_date: t.trip_date || String(t.departure_at || '').slice(0, 10),
     price: t.price || 0,
@@ -452,6 +732,11 @@ async function check(tg, state, dryRun = false) {
   // Birinchi tekshiruvda hozir bor reyslar "yangi" emas: ular haqida alohida
   // xabar yubormaymiz, oxirida bitta umumiy ro'yxat yuboramiz.
   const firstRun = !state.last_check;
+  // Yangi reys chiqsa, avval uni band qilamiz (tezlik muhim), keyin xabar beramiz
+  if (!firstRun && !dryRun && fresh.length) {
+    for (const c of fresh) state.seen[String(c.id)] = c.trip_date; // bron paytida takrorlanmasin
+    await tryAutoBook(tg, state, fresh);
+  }
   for (const c of fresh) {
     const text = formatTrip(c);
     if (dryRun) console.log('-'.repeat(40) + '\n' + text);
@@ -549,6 +834,23 @@ async function handleUpdate(tg, state, upd, botUsername, greeted) {
     } else if (ADMIN_IDS.includes(userId)) {
       await tg.send(chatId, await formatStats(tg, state));
     } // boshqalarga javob bermaymiz
+  } else if (['/tolandi', '/bron_on', '/bron_off', '/bron'].includes(cmd)) {
+    const userId = (msg.from && msg.from.id) || chatId;
+    if (!ADMIN_IDS.includes(userId)) return;
+    if (cmd === '/tolandi') {
+      remindersStopped = true;
+    } else if (cmd === '/bron_on') {
+      state.autobook = true;
+      await tg.send(chatId, "🟢 Avtomatik bron <b>yoqildi</b>.");
+    } else if (cmd === '/bron_off') {
+      state.autobook = false;
+      await tg.send(chatId, "🔴 Avtomatik bron <b>o'chirildi</b>. Yoqish: /bron_on");
+    } else {
+      const on = AUTO_BOOK && state.autobook !== false;
+      await tg.send(chatId, `🎟 Avtomatik bron: <b>${on ? 'yoqilgan' : "o'chirilgan"}</b>\n` +
+        `Token: ${AVTOTICKET_TOKEN ? 'bor' : "yo'q"} · Yo'lovchi: ${PASSENGER && PASSENGER !== 'invalid' ? esc(PASSENGER.name || '?') : "sozlanmagan"}\n` +
+        `Oxirgi bronlar: ${(state.bookings || []).slice(-3).map((b) => `${b.seat}-joy`).join(', ') || "yo'q"}`);
+    }
   } else if (cmd === '/help') {
     await tg.send(chatId, welcomeText());
   }
@@ -604,6 +906,38 @@ async function runOnce(tg, state, botUsername) {
 async function main() {
   const args = process.argv.slice(2);
 
+  if (args.includes('--book-real')) {
+    // node bot.js --book-real <sana> <reys_id> [api_id] — HAQIQIY bron qiladi (to'lamasangiz ~10 daqiqada bekor bo'ladi)
+    const i = args.indexOf('--book-real');
+    const [date, id, apiId = '0'] = args.slice(i + 1);
+    if (!date || !id) { console.error('Foydalanish: node bot.js --book-real 2026-12-22 130121 [0]'); process.exit(1); }
+    try {
+      const r = await bookTrip({ trip_date: date, id, api_id: apiId }, { screenshot: 'book-real.png' });
+      console.log(`OK: ${r.seat}-joy bron qilindi, ${r.secondsLeft} soniya amal qiladi.`);
+      console.log(`Buyurtma sahifasi: ${r.orderUrl}`);
+      console.log(`To'lov havolasi:   ${r.payUrl || "(olinmadi)"}`);
+    } catch (e) {
+      console.error(`XATO (${e.code}): ${e.message}. Rasm: book-real.png`);
+      process.exit(1);
+    }
+    return;
+  }
+
+  if (args.includes('--book-dry')) {
+    // node bot.js --book-dry <sana> <reys_id> [api_id]  — formani to'ldiradi, "To'lov"ni bosmaydi
+    const i = args.indexOf('--book-dry');
+    const [date, id, apiId = '0'] = args.slice(i + 1);
+    if (!date || !id) { console.error('Foydalanish: node bot.js --book-dry 2026-12-22 130121 [0]'); process.exit(1); }
+    try {
+      const r = await bookTrip({ trip_date: date, id, api_id: apiId }, { dryRun: true, screenshot: 'book-dry.png' });
+      console.log(`OK: ${r.seat}-joy tanlandi, forma to'ldirildi. Rasm: book-dry.png`);
+    } catch (e) {
+      console.error(`XATO (${e.code}): ${e.message}. Rasm: book-dry.png`);
+      process.exit(1);
+    }
+    return;
+  }
+
   if (args.includes('--test')) {
     const state = { seen: {}, chats: [], current: [] };
     await check(null, state, true);
@@ -622,6 +956,7 @@ async function main() {
   await tg.call('deleteWebhook'); // getUpdates ishlashi uchun
   log.info(`Bot: @${me.username} | ${FROM_ID} → ${TO_ID} | ${DATE_FROM} … ${DATE_TO} | har ${CHECK_INTERVAL}s`);
 
+  botUsernameGlobal = me.username;
   const state = loadState();
   process.on('SIGINT', () => { saveState(state); process.exit(0); });
   process.on('SIGTERM', () => { saveState(state); process.exit(0); });

@@ -12,7 +12,7 @@ concurrency:
 jobs:
   check:
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 15   # bron qilinsa, bot 10 daqiqagacha eslatma yuborib turadi
     steps:
       - uses: actions/checkout@v4
 
@@ -41,6 +41,10 @@ jobs:
         env:
           BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
           ADMIN_IDS: ${{ secrets.ADMIN_IDS }}
+          AUTO_BOOK: "1"
+          AVTOTICKET_TOKEN: ${{ secrets.AVTOTICKET_TOKEN }}
+          AVTOTICKET_USER: ${{ secrets.AVTOTICKET_USER }}
+          PASSENGER: ${{ secrets.PASSENGER }}
           DATE_FROM: "2026-12-19"
           DATE_TO: "2026-12-22"
           BROWSER_CHANNEL: chrome

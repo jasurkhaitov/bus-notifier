@@ -22,21 +22,3 @@ Bot messages are in Uzbek. Example notification:
 
 The message gives the route, date, departure time, ticket price, free seats and bus, and ends with a link to the booking page.
 Seat icons: 🟢 more than 10 seats free, 🟡 10 or fewer left, 🔴 sold out.
-
-## Commands
-
-| Command | What it does |
-|---|---|
-| `/start` | Subscribe to notifications and get the current list of trips (grouped by date, with a link to each date's page) |
-| `/stop` | Unsubscribe |
-| `/stats` | Number of subscribed users and groups, with group names. Admins only (`ADMIN_IDS`); the bot ignores it from anyone else |
-
-If you add the bot to a group, it subscribes the group automatically and posts there. Removing it from the group unsubscribes the group.
-
-## GitHub Actions (free, no server needed)
-
-1. Upload these files to the repo: `bot.js`, `package.json`, `package-lock.json`, `.github/workflows/notifier.yml`.
-2. Under **Settings → Secrets and variables → Actions**, add these secrets:
-   - `BOT_TOKEN`: the token from @BotFather
-   - `ADMIN_IDS`: Telegram IDs allowed to use `/stats`, separated by commas. To find yours, message @userinfobot, or send `/stats` to the bot before this secret is set and it will reply with your ID.
-3. Go to **Actions → bus-notifier → Run workflow**. If the log shows `Tekshirildi: … reys, … 0 xato` ("checked: … trips, … 0 errors"), it's working.
